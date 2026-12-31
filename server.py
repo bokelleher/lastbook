@@ -46,9 +46,11 @@ os.environ.setdefault('SURVIVAL_DISABLE_INDEX_WATCH', '1')
 import engine.library as library  # noqa: E402  (provides Handler, search DB path, ZIM reader)
 import retrieval, assistant  # noqa: E402
 import secrets  # noqa: E402
+import accounts  # noqa: E402  (optional names and passwords for --lan, in place of the access link)
 remote_records = library.remote_records  # videos moved to remote drives by the library's workers; none in the packaged app
 INDEX = None  # retrieval.Index, created in main()
 LAN_KEY = None
+ACCOUNTS = accounts.Accounts(HERE / 'derived')
 SERVER = None  # the running HTTP server, so the packaged app's launcher can stop it
 
 _pdf_lock = threading.Lock()  # PDFium is not thread-safe
@@ -1643,13 +1645,15 @@ def pack_datasets(have):
 
 # --------------------------------------------------------------- handler ----
 class Handler(library.Handler):
-    def send_json(self, obj, status=200, cache=None):
+    def send_json(self, obj, status=200, cache=None, headers=None):
         data = obj if isinstance(obj, bytes) else json.dumps(obj, separators=(',', ':')).encode()
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
         if cache:
             self.send_header('Cache-Control', cache)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -1822,12 +1826,16 @@ class Handler(library.Handler):
         return self.send_json({'error': f'Server error ({sys.exc_info()[0].__name__}).'}, 500)
 
     def lan_ok(self):
-        """Loopback is always allowed. Other devices need the LAN access key once (then a cookie)."""
+        """Loopback is always allowed. Other devices sign in when there are accounts (accounts.py); otherwise they need the LAN access key once (then a cookie)."""
         ip = self.client_address[0]
-        if ip in ('127.0.0.1', '::1') or ip.startswith('::ffff:127.'):
+        self.account = None    # who is signed in, when there are accounts
+        self.this_computer = ip in ('127.0.0.1', '::1') or ip.startswith('::ffff:127.')
+        if self.this_computer:
             return True
         if not LAN_KEY:
             return False
+        if ACCOUNTS.enabled():
+            return self.account_gate(ip)
         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
         cookie = self.headers.get('Cookie') or ''
         if secrets.compare_digest(qs.get('key', [''])[0], LAN_KEY):
@@ -1839,7 +1847,86 @@ class Handler(library.Handler):
         m = re.search(r'(?:^|;\s*)sg_key=([^;]+)', cookie)
         return bool(m and secrets.compare_digest(m.group(1), LAN_KEY))
 
+    # -- accounts (accounts.py): only when at least one exists ----------------------------------------------------------
+    def account_gate(self, ip):
+        """True for a signed-in device. The sign-in page and its POST are answered here (None). Anything else is refused (False)."""
+        self.account = ACCOUNTS.session(accounts.cookie_of(self.headers.get('Cookie')))
+        if self.account:
+            return True
+        path = urllib.parse.urlsplit(self.path).path
+        if path == '/login' and self.command in ('GET', 'HEAD'):
+            self.send_static(WEB / 'login.html')
+            return None
+        if path == '/api/login' and self.command == 'POST':
+            d = self.read_json(2000)
+            try:
+                token, who = ACCOUNTS.sign_in(d.get('name'), d.get('password'), ip)
+            except accounts.Refused as e:
+                print(f'accounts: sign-in refused for {str(d.get("name"))[:40]!r} from {ip}', flush=True)
+                self.send_json({'error': str(e)}, 403)
+                return None
+            print(f'accounts: {who["name"]} signed in from {ip}', flush=True)
+            self.send_json({'ok': True, 'name': who['name']}, headers={'Set-Cookie': accounts.set_cookie(token)})
+            return None
+        return False
+
+    def read_json(self, limit):
+        """The request's JSON object, or {} for anything else."""
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+            d = json.loads(self.rfile.read(min(max(n, 0), limit)) or b'{}')
+            return d if isinstance(d, dict) else {}
+        except ValueError:
+            return {}
+
+    def is_admin(self):
+        """This computer, or a signed-in administrator. A device that came in by the access link never is."""
+        return self.this_computer or bool(self.account and self.account['admin'])
+
+    def accounts_post(self, rpath):
+        d = self.read_json(4000)
+        who = self.account['name'] if self.account else 'this computer'
+        token = accounts.cookie_of(self.headers.get('Cookie'))
+        try:
+            if rpath == '/api/logout':
+                ACCOUNTS.sign_out(token)
+                return self.send_json({'ok': True}, headers={'Set-Cookie': accounts.CLEAR_COOKIE})
+            if rpath == '/api/account/password':    # your own: the current password is asked again
+                if not self.account:
+                    return self.send_json({'error': 'Nobody is signed in on this device.'}, 400)
+                accounts.check_password(d.get('new'))
+                ACCOUNTS.verify(self.account['name'], d.get('current'), self.client_address[0])
+                ACCOUNTS.set_password(self.account['name'], d.get('new'), keep=token)
+                print(f'accounts: {who} changed their password', flush=True)
+                return self.send_json({'ok': True})
+            if not self.is_admin():
+                return self.send_json({'error': 'Only an administrator can change accounts.'}, 403)
+            action, name = d.get('action'), d.get('name')
+            if action == 'add':
+                ACCOUNTS.add(name, d.get('password'), admin=bool(d.get('admin')) or not ACCOUNTS.enabled())
+            elif action == 'remove':
+                ACCOUNTS.remove(name)
+            elif action == 'password':
+                ACCOUNTS.set_password(name, d.get('password'), keep=token if self.account and self.account['name'] == accounts.clean_name(name) else None)
+            elif action == 'admin':
+                ACCOUNTS.set_admin(name, bool(d.get('admin')))
+            else:
+                return self.send_json({'error': 'action is add, remove, password or admin'}, 400)
+            print(f'accounts: {who} did {action} on {str(name)[:40]!r}', flush=True)
+            return self.send_json({'ok': True, 'users': ACCOUNTS.listing()})
+        except accounts.Refused as e:
+            return self.send_json({'error': str(e)}, 400)
+
     def deny(self):
+        if LAN_KEY and ACCOUNTS.enabled():    # not signed in: a page goes to the sign-in page, the app's own requests are told to
+            path = urllib.parse.urlsplit(self.path).path
+            if self.command == 'POST' or path.startswith('/api/'):
+                return self.send_json({'error': 'Sign in to use this library.'}, 401, headers={'X-Lastbook-Sign-In': '1'})
+            self.send_response(302)
+            self.send_header('Location', '/login')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         body = b'<!doctype html><meta name=viewport content="width=device-width"><title>Lastbook</title><p style="font:18px system-ui;padding:24px">This guide is shared on this network only with an access link. Ask the person running it for the link shown when it started.</p>'
         self.send_response(403)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -1885,6 +1972,8 @@ class Handler(library.Handler):
         if not ok:
             return self.deny()
         rpath = urllib.parse.urlsplit(self.path).path
+        if rpath in ('/api/logout', '/api/account/password', '/api/accounts'):
+            return self.accounts_post(rpath)
         if rpath.startswith('/api/setup/'):  # first-run setup and Library and local AI: engine/setup/api.py, this computer only
             return setup_api.handle(self, 'POST', rpath)
         if rpath.startswith('/api/update/'):  # Check for updates, when the person asks: engine/update.py, this computer only
@@ -1973,9 +2062,20 @@ class Handler(library.Handler):
                 return self.deny()
             url = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(url.path)
+            if path == '/login':    # already signed in, or this computer, which never has to
+                self.send_response(302)
+                self.send_header('Location', '/')
+                self.send_header('Content-Length', '0')
+                return self.end_headers()
             if not self.path_ok(path):
                 return self.send_json({'error': 'not found'}, 404)
             qs = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+            if path == '/api/account':
+                return self.send_json({'accounts': ACCOUNTS.enabled(), 'name': self.account and self.account['name'], 'admin': self.is_admin(), 'this_computer': self.this_computer, 'lan': bool(LAN_KEY)})
+            if path == '/api/accounts':
+                if not self.is_admin():
+                    return self.send_json({'error': 'Only an administrator can see the accounts.'}, 403)
+                return self.send_json({'users': ACCOUNTS.listing()})
             if path.startswith('/api/setup/'):
                 return setup_api.handle(self, 'GET', path)
             if path.startswith('/api/update/'):
@@ -2144,7 +2244,10 @@ def serve(port, lan=False):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(('10.255.255.255', 1)); ip = s.getsockname()[0]; s.close()
         except OSError:
             ip = '<this-computer-ip>'
-        print(f'Phones on this network: http://{ip}:{port}/?key={LAN_KEY}  (keep this link private; delete derived/lan-key to change it)', flush=True)
+        if ACCOUNTS.enabled():
+            print(f'Other devices on this network: http://{ip}:{port}/ and sign in  (accounts are on, so the access link is off; server.py --list-users)', flush=True)
+        else:
+            print(f'Phones on this network: http://{ip}:{port}/?key={LAN_KEY}  (keep this link private; delete derived/lan-key to change it)', flush=True)
     srv.serve_forever()
 
 
@@ -2154,7 +2257,14 @@ def main():
     ap.add_argument('--lan', action='store_true', help='also serve phones on the same network; they need the printed access link')
     ap.add_argument('--no-index', action='store_true', help='do not update the semantic index in the background')
     ap.add_argument('--data', help='data folder holding library-data/ and derived/ (or set LASTBOOK_DATA); default: beside this program')
+    ap.add_argument('--add-user', metavar='NAME', help='make an account and exit (asks for the password). With accounts, other devices sign in and the access link is off')
+    ap.add_argument('--admin', action='store_true', help='with --add-user: an administrator, who can manage accounts on the Users page (the first account always is)')
+    ap.add_argument('--set-password', metavar='NAME', help='set an account\'s password and exit')
+    ap.add_argument('--remove-user', metavar='NAME', help='remove an account and exit; removing the last one brings the access link back')
+    ap.add_argument('--list-users', action='store_true', help='list the accounts and exit')
     a = ap.parse_args()
+    if a.add_user or a.set_password or a.remove_user or a.list_users:
+        raise SystemExit(accounts.command(ACCOUNTS, a))
     init(a.no_index)
     serve(a.port, a.lan)
 

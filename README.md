@@ -122,6 +122,21 @@ LASTBOOK_DATA=/path/to/LastbookData python3 server.py          # then open http:
 See [docs/LIBRARY-SERVER.md](docs/LIBRARY-SERVER.md). It was written for the household library this project grew out of,
 so some of its paths and ports describe that setup. The desktop app does not use this port.
 
+**Accounts (optional).** `server.py --lan` shares the library with one private access link. To give each person a name and
+a password instead, make the first account on the computer that runs it:
+
+```bash
+LASTBOOK_DATA=/path/to/LastbookData python3 server.py --add-user NAME     # asks for the password; the first account is an administrator
+```
+
+From then on other devices sign in at `/login` and the access link stops working; this computer itself never signs in.
+An administrator adds and removes people, sets passwords and names other administrators on the **Users** page;
+`--list-users`, `--set-password NAME` and `--remove-user NAME` do the same from the command line, also while the server
+runs. Removing the last account brings the access link back. Passwords are kept as scrypt hashes in
+`derived/accounts.json`, sign-ins in `derived/sessions.json` (both readable by the owner only), and five wrong passwords
+in a row lock that name from that address for a minute, doubling to fifteen (`accounts.py`). Lastbook serves plain HTTP,
+so on a network a password is only as private as the network: put HTTPS in front before sharing more widely.
+
 ## Build the apps
 
 The builds write into `derived/app-build/` and refuse to finish if the package scan finds something that must not ship:
@@ -219,7 +234,9 @@ before running them. Their disposable test distro is named `LastbookTest`, with 
 python3 -B -m unittest app.tests.test_bridge app.tests.test_setup app.tests.test_data_folder app.tests.test_what_ships app.tests.test_update app.tests.test_address_search app.tests.test_topic_search app.tests.test_validate_topics app.tests.test_libq
 ```
 
-`test_bridge` needs a data folder (`LASTBOOK_DATA`); the others run without a library. `packaging/test_pack_tools.py SAMPLE
+`test_bridge` needs a data folder (`LASTBOOK_DATA`); the others run without a library. `app.tests.test_accounts` runs on
+its own (`python3 -B -m unittest app.tests.test_accounts`): it opens local test servers, and `test_bridge` checks that
+its process opens none. `packaging/test_pack_tools.py SAMPLE
 WORK` checks the pack tools against a pack sample (`build_packs.py build <pack> --sample N`). The `mac_*` and `win_*`
 scripts in `app/tests/` drive a real build against a real data folder, and their paths are placeholders
 (`/path/to/lastbook`, `C:\Users\you\app-test`) to set for your own machine.
