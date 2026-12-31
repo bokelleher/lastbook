@@ -9,13 +9,26 @@ import retrieval
 from engine.paths import ro_uri
 
 import os
-LOOPBACK = re.compile(r'http://(127\.0\.0\.1|\[::1\]):\d+(/[^\s]*)?')
+# For a llama.cpp server (llama-server) on this computer that listens on a LAN address, asks for an API key, or runs a
+# text-only model whose chat template takes one system message (Qwen). All four unset: loopback only, no key, as before.
+#   SURVIVAL_MODEL_HOST        one more IPv4 address of this computer the model server may be at, besides loopback
+#   SURVIVAL_MODEL_KEY         sent as a Bearer token (llama-server's own LLAMA_API_KEY is read when this is unset)
+#   SURVIVAL_MODEL_TEXT_ONLY   1 = the model has no image input: view_page is not offered
+#   SURVIVAL_MODEL_ONE_SYSTEM  1 = later system messages are sent as user notes
+_HOST = os.environ.get('SURVIVAL_MODEL_HOST', '')
+if _HOST and not re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', _HOST):
+    raise SystemExit('SURVIVAL_MODEL_HOST must be an IPv4 address of this computer')
+_HOSTS = r'(127\.0\.0\.1|\[::1\]' + ('|' + re.escape(_HOST) if _HOST else '') + ')'
+MODEL_KEY = os.environ.get('SURVIVAL_MODEL_KEY') or os.environ.get('LLAMA_API_KEY') or ''
+TEXT_ONLY = os.environ.get('SURVIVAL_MODEL_TEXT_ONLY') == '1'
+ONE_SYSTEM = os.environ.get('SURVIVAL_MODEL_ONE_SYSTEM') == '1'   # Qwen's chat template raises on a system message after the first
+LOOPBACK = re.compile(r'http://' + _HOSTS + r':\d+(/[^\s]*)?')
 
 
 def loopback_base(value):
     """The model server's address, or ValueError for anything off this computer. 'localhost' becomes 127.0.0.1: a hosts file could point the name anywhere."""
     base = re.sub(r'^http://localhost:', 'http://127.0.0.1:', value.rstrip('/'))
-    if not re.fullmatch(r'http://(127\.0\.0\.1|\[::1\]):\d+', base):
+    if not re.fullmatch(r'http://' + _HOSTS + r':\d+', base):
         raise ValueError('not a loopback http address')
     return base
 
@@ -63,6 +76,10 @@ def model_open(req, timeout):
     url = req if isinstance(req, str) else req.full_url
     if not LOOPBACK.fullmatch(url):
         raise urllib.error.URLError('not a loopback address')
+    if MODEL_KEY:
+        if isinstance(req, str):
+            req = urllib.request.Request(req)
+        req.add_header('Authorization', 'Bearer ' + MODEL_KEY)
     return _opener.open(req, timeout=timeout)
 
 
@@ -83,7 +100,7 @@ def model_status():
         except Exception as e:
             _status.update(online=False, error=type(e).__name__)
         _status['at'] = time.time()
-    return {'model': MODEL, 'online': _status['online'], 'error': _status['error'], 'local': local, 'vision': True,
+    return {'model': MODEL, 'online': _status['online'], 'error': _status['error'], 'local': local, 'vision': not TEXT_ONLY,
             'index': dict(INDEX.status) if INDEX else {'state': 'off'}}
 
 
@@ -395,8 +412,24 @@ SYSTEM_TEXT_ONLY = SYSTEM.replace(', view_page when a diagram or table matters',
 ROUND_TOKENS = 1800
 
 
+def _one_system(msgs):
+    """The same messages for a chat template that takes one system message, first: the leading ones joined, later ones as user notes."""
+    out = []
+    for m in msgs:
+        if m.get('role') == 'system' and out and isinstance(m.get('content'), str):
+            if all(x.get('role') == 'system' for x in out):
+                out[0] = {'role': 'system', 'content': out[0]['content'] + '\n\n' + m['content']}
+            else:
+                out.append({'role': 'user', 'content': '[Note from Lastbook, not written by the person]\n' + m['content']})
+        else:
+            out.append(m)
+    return out
+
+
 def _http_round(msgs, tools, cancelled, wrote, set_state):
     """One model turn from the model server at BASE. (content, {index: call}), 'stopped', or a sentence saying what failed."""
+    if ONE_SYSTEM:
+        msgs = _one_system(msgs)
     body = {'model': MODEL, 'messages': msgs, 'stream': True, 'temperature': 0.2, 'max_tokens': ROUND_TOKENS, 'reasoning_effort': REASONING_EFFORT}
     if tools:
         body['tools'] = tools
@@ -523,9 +556,10 @@ def chat(messages, about, emit, cancelled):
             state[0] = s
             emit({'type': 'state', 'state': s})
     local = local_on()
-    tools = [t for t in TOOLS if t['function']['name'] != 'view_page'] if local else TOOLS   # the local model reads text only
-    if local:
+    tools = [t for t in TOOLS if t['function']['name'] != 'view_page'] if local or TEXT_ONLY else TOOLS   # the local model reads text only
+    if local or TEXT_ONLY:
         msgs[0] = {'role': 'system', 'content': SYSTEM_TEXT_ONLY}
+    if local:
         set_state('starting')
         shown = [None]
 
